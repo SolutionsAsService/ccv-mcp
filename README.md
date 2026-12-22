@@ -117,3 +117,9 @@ sharing a microphone's sound, long sessions, accents.
 - **A relay (TURN).** A client whose network blocks ports 7881 and 7882 cannot join.
 - **Phone calls, group sessions and children's sessions.**
 - **Surviving a crash.** A session lives in memory until it is sent. If the computer stops, it is lost.
+
+## Where this fits in Kuddo
+
+This is the voice layer. It captures a consented session between two people and hands the transcript to the Fidelity Engine once. The clinician then confirms
+who said what in the Workspace, because no session can be shown as a pass until a person has.
+The whole stack, and what is still unproven, is in the [plan](https://github.com/PrometheusIntelligence/medical-startup-plan).
