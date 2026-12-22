@@ -12,7 +12,7 @@ try {
     livekit: config.livekit,
     port: config.port,
     log,
-    onHeard: (text, identity) => send({ type: 'heard', text, from: identity, at: Date.now() }),
+    onHeard: (text, identity, start, end) => send({ type: 'heard', text, from: identity, start, end, at: Date.now() }),
   });
   send({ type: 'ready', url: host.url });
 
@@ -24,6 +24,10 @@ try {
       } catch (err) {
         send({ type: 'spoke', id: msg.id, error: err.message });
       }
+    }
+    if (msg.type === 'drain') {
+      await host.drain();
+      send({ type: 'spoke', id: msg.id });
     }
     if (msg.type === 'stop') {
       await host.close();

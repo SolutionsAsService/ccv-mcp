@@ -30,6 +30,21 @@ export function safeIdentity(raw, fallback = 'browser') {
   return typeof raw === 'string' && IDENTITY.test(raw) ? raw : fallback;
 }
 
+// Who a participant is comes from how they joined, so a transcript's labels are not guessed from the sound.
+export const SESSION_ROLES = { clinician: 'Clinician', client: 'Client' };
+
+const vttTime = (ms) => new Date(Math.max(0, Math.round(ms))).toISOString().slice(11, 23);
+
+// A captured session as WebVTT, in the order people spoke. Times are relative to the session's start. Speech from anyone who
+// did not join as the clinician or the client keeps its identity as the label, so an importer has to ask who it was.
+export function sessionVtt({ startedAt, turns }) {
+  const cues = [...turns].sort((a, b) => a.start - b.start).map((t, i) => {
+    const text = t.text.replace(/\s+/g, ' ').replaceAll('-->', '->').trim();
+    return `${i + 1}\n${vttTime(t.start - startedAt)} --> ${vttTime(Math.max(t.end, t.start) - startedAt)}\n<v ${SESSION_ROLES[t.from] ?? t.from}>${text}\n`;
+  });
+  return `WEBVTT\n\n${cues.join('\n')}`;
+}
+
 // The log line for a transcribed utterance: its size and length, not its words.
 export function utteranceLogLine(text, samples, rate) {
   const words = text.split(/\s+/).filter(Boolean).length;

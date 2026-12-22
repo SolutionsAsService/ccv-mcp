@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { livekitConfig, safeIdentity, utteranceLogLine, offline } from '../src/policy.mjs';
+import { livekitConfig, safeIdentity, sessionVtt, utteranceLogLine, offline } from '../src/policy.mjs';
 import { MODEL_FILES, ensureModels, ensureLiveKit } from '../src/install.mjs';
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
@@ -71,4 +71,19 @@ test('offline mode refuses to download anything', async () => {
     if (before === undefined) delete process.env.CCV_OFFLINE; else process.env.CCV_OFFLINE = before;
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('a captured session is labelled by who joined, in the order they spoke', () => {
+  const vtt = sessionVtt({ startedAt: 1000, turns: [
+    { from: 'client', start: 5000, end: 6500, text: 'Better,\n thanks --> really.' },
+    { from: 'clinician', start: 900, end: 3000, text: 'How was the week?' },
+    { from: 'browser-x1', start: 9000, end: 9500, text: 'Hello' },
+  ] });
+  assert.equal(vtt, 'WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\n<v Clinician>How was the week?\n\n'
+    + '2\n00:00:04.000 --> 00:00:05.500\n<v Client>Better, thanks -> really.\n\n3\n00:00:08.000 --> 00:00:08.500\n<v browser-x1>Hello\n');
+});
+
+test('the room page loads nothing from outside the host', () => {
+  const web = path.join(SRC, '..', 'stack', 'web');
+  for (const f of readdirSync(web)) assert.ok(!/https?:\/\//.test(readFileSync(path.join(web, f), 'utf8')), f);
 });

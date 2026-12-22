@@ -5,7 +5,8 @@
 //   voice_status  setup progress, host state, recent log lines (never spoken words)
 //   voice_speak   say text in the room (streams per sentence)
 //   voice_heard   recent utterances the host transcribed
-import { mkdirSync, appendFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+//   voice_session_start / voice_session_end   capture a whole session, one voice per person, as WebVTT
+import { mkdirSync, appendFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +16,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { loadDotEnv } from './env.mjs';
-import { livekitConfig } from './policy.mjs';
+import { livekitConfig, sessionVtt } from './policy.mjs';
 const HEARD_KEEP = 50;
 const LOG_KEEP = 200;
 const LIVEKIT_PORT = 7880;
@@ -28,6 +29,7 @@ const state = {
   livekit: null,
   host: null,
   heard: [],
+  session: null, // { startedAt, turns } while a session is being captured; held in memory only
   logs: [],
 };
 
@@ -145,11 +147,12 @@ function startHostChild(config) {
     let nextId = 0;
     child.on('message', (msg) => {
       if (msg.type === 'log') (noisy(msg.line) ? quietLog('host', msg.line) : log(`host: ${msg.line}`));
-      if (msg.type === 'ready') resolve({ child, url: msg.url, speak: (t) => speakVia(child, pendingSpeech, () => nextId++, t) });
+      if (msg.type === 'ready') resolve({ child, url: msg.url, speak: (t) => ask(child, pendingSpeech, nextId++, { type: 'speak', text: t }), drain: () => ask(child, pendingSpeech, nextId++, { type: 'drain' }) });
       if (msg.type === 'error') reject(new Error(msg.message));
       if (msg.type === 'heard') {
         state.heard.push({ at: msg.at, from: msg.from, text: msg.text });
         if (state.heard.length > HEARD_KEEP) state.heard.shift();
+        if (state.session && msg.start >= state.session.startedAt - 1000) state.session.turns.push({ from: msg.from, start: msg.start, end: msg.end, text: msg.text });
       }
       if (msg.type === 'spoke') {
         const done = pendingSpeech.get(msg.id);
@@ -159,17 +162,17 @@ function startHostChild(config) {
     });
     child.on('exit', (code) => {
       log(`host exited (${code})`);
+      for (const p of pendingSpeech.values()) p.reject(new Error('the voice host stopped'));
       state.host = null;
       reject(new Error(`host exited (${code}) before ready`));
     });
   });
 }
 
-function speakVia(child, pending, nextId, spoken) {
-  const id = nextId();
+function ask(child, pending, id, message) {
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    child.send({ type: 'speak', id, text: spoken });
+    child.send({ ...message, id });
   });
 }
 
@@ -211,6 +214,7 @@ function status() {
     livekit: state.livekit ? 'running (started by ccv)' : process.env.LIVEKIT_URL ? 'external' : 'stopped',
     host: state.host ? state.host.url : 'stopped',
     heard: state.heard.length,
+    session: state.session ? `capturing, ${state.session.turns.length} turns` : 'none',
     logs: state.logs.slice(-20),
   }, null, 2);
 }
@@ -223,7 +227,7 @@ export async function main() {
   if (loaded.length) log(`loaded from .env: ${loaded.join(', ')}`);
   ensureSetup().catch(() => {});
 
-  const server = new McpServer({ name: 'ccv', version: '0.2.0' });
+  const server = new McpServer({ name: 'ccv', version: '0.3.0' });
 
   server.registerTool('voice_setup', {
     description: 'Install LiveKit and download the speech models in the background. Runs automatically at launch; use this only to retry after an error.',
@@ -261,6 +265,37 @@ export async function main() {
     description: 'Recent utterances transcribed from the room, oldest first.',
     inputSchema: { since: z.number().optional().describe('only utterances after this epoch ms') },
   }, async ({ since = 0 }) => text(JSON.stringify(state.heard.filter((u) => u.at > since), null, 2)));
+
+  server.registerTool('voice_session_start', {
+    description: 'Start capturing a session. Give the clinician the page address with ?as=clinician and the client the one with ?as=client: each voice is then labelled by who joined. Ask the clinician first whether the client has agreed to be recorded, and pass their answer; never assume it.',
+    inputSchema: { client_agreed_to_recording: z.boolean() },
+  }, async ({ client_agreed_to_recording: agreed }) => {
+    if (!agreed) return text('not started: the client has not agreed to be recorded');
+    if (!state.host) return text('voice host is not running; call voice_start');
+    if (state.session) return text('a session is already being captured; call voice_session_end first');
+    state.session = { startedAt: Date.now(), turns: [] };
+    log('session capture started');
+    return text(`capturing. Clinician: ${state.host.url}?as=clinician  Client: ${state.host.url}?as=client`);
+  });
+
+  server.registerTool('voice_session_end', {
+    description: 'Stop capturing and write the transcript (WebVTT, speakers labelled) to a new file. It holds the session in plain text: ingest it into the Fidelity Engine, then delete it. With discard, nothing is written.',
+    inputSchema: { file: z.string().min(1).optional().describe('path for the .vtt file; must not exist yet'), discard: z.boolean().optional() },
+  }, async ({ file, discard }) => {
+    const s = state.session;
+    if (!s) return text('no session is being captured');
+    if (discard) { state.session = null; log('session discarded'); return text('discarded; nothing was written'); }
+    if (!file) return text('give a file path, or discard: true');
+    await state.host?.drain().catch(() => {}); // speech still being transcribed belongs to the session
+    try {
+      writeFileSync(path.resolve(file), sessionVtt(s), { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      return text(`not written (${err.code}); the session is still held, so try another path`);
+    }
+    state.session = null;
+    log(`session written: ${s.turns.length} turns`);
+    return text(`${s.turns.length} turns written to ${path.resolve(file)}`);
+  });
 
   await server.connect(new StdioServerTransport());
   log('ccv MCP server ready');

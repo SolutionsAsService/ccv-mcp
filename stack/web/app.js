@@ -1,14 +1,19 @@
 // Browser side of the voice loop: publishes the mic (receiver path) and plays the host's track (responder path).
-import { Room, RoomEvent, Track } from 'https://esm.sh/livekit-client@2';
+import { Room, RoomEvent, Track } from '/livekit-client.js';
 
 const $ = (id) => document.getElementById(id);
+const AS = new URLSearchParams(location.search).get('as');
+if (['clinician', 'client'].includes(AS)) {
+  $('who').textContent = `You are joining as the ${AS}. What you say is turned into text, labelled "${AS}", on the computer that runs this room.`;
+}
 const setStatus = (s) => { $('status').textContent = s; };
 let room;
 
 async function join() {
   $('join').disabled = true;
   setStatus('connecting');
-  const identity = `browser-${Math.random().toString(36).slice(2, 7)}`;
+  // ?as=clinician or ?as=client names this person in a captured session's transcript.
+  const identity = ['clinician', 'client'].includes(AS) ? AS : `browser-${Math.random().toString(36).slice(2, 7)}`;
   const { url, token } = await (await fetch(`/token?identity=${identity}`)).json();
   // Browser echo cancellation removes the host's own voice from the mic, so barge-in hears only the user.
   // Noise suppression and gain stay off so the host sees the mic as captured.

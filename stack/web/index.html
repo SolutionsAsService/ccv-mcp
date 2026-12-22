@@ -1,8 +1,13 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
-<title>lk voice</title>
-<h1>lk voice</h1>
-<p><button id="join">Join</button> <button id="leave" disabled>Leave</button> <button id="share" disabled>Share screen audio</button> <span id="status">idle</span></p>
-<p>Speak into your mic, or share a screen/tab with audio. The host transcribes both, the session replies, and the reply plays here.</p>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice room</title>
+<link rel="stylesheet" href="style.css">
+<h1>Voice room</h1>
+<p id="who">What you say in this room is turned into text on the computer that runs it.</p>
+<p class="row"><button id="join">Join</button> <button id="leave" disabled>Leave</button> <button id="share" disabled>Share screen audio</button></p>
+<p id="status" role="status">Not connected</p>
 <div id="audio"></div>
 <script type="module" src="app.js"></script>
+</html>

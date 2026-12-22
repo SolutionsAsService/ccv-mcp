@@ -1,6 +1,6 @@
 {
   "name": "ccv",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Voice stack MCP server: LiveKit room, speech-to-text and text-to-speech, run with npx",
   "type": "module",
   "bin": {
@@ -25,6 +25,7 @@
     "@echogarden/espeak-ng-emscripten": "^0.3.5",
     "@livekit/rtc-node": "^1.2.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "livekit-client": "^2.26.3",
     "livekit-server-sdk": "^2.19.2",
     "onnxruntime-node": "^1.24.3",
     "zod": "^4.6.7"

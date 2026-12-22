@@ -14,7 +14,11 @@ import { modelDir } from './install.mjs';
 import { safeIdentity, utteranceLogLine } from './policy.mjs';
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'stack', 'web');
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript' };
+const CLIENT_LIB = fileURLToPath(import.meta.resolve('livekit-client')).replace(/[^/\\]+$/, 'livekit-client.esm.mjs');
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+
+// The page may load only what this host serves, and connect only to it and to the room.
+const PAGE_POLICY = "default-src 'self'; connect-src 'self' ws: wss:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'";
 
 const STT_RATE = 16000;
 const FRAME_MS = 20;
@@ -124,7 +128,7 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
     return job;
   }
 
-  async function handleUtterance(frames, identity) {
+  async function handleUtterance(frames, identity, start) {
     const total = frames.reduce((n, f) => n + f.length, 0);
     const pcm = new Int16Array(total);
     let off = 0;
@@ -133,7 +137,7 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
       const heard = (await transcribeQueued(pcm)).trim();
       if (!heard) return;
       log(utteranceLogLine(heard, total, STT_RATE));
-      onHeard?.(heard, identity);
+      onHeard?.(heard, identity, start, start + (total / STT_RATE) * 1000);
     } catch (err) {
       log(`utterance failed: ${err.message}`);
     }
@@ -144,9 +148,16 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
     const decimate = makeDecimator();
     const preRoll = [];
     let utter = null;
+    let began = 0;
     let silent = 0;
     let voiced = 0;
     let bargeCount = 0;
+    const flush = () => {
+      if (utter && voiced >= MIN_SPEECH_FRAMES) handleUtterance(utter, identity, began);
+      utter = null;
+      voiced = 0;
+    };
+    openUtterances.add(flush);
     for await (const frame of stream) {
       const pcm16k = decimate(frame.data);
       const db = rawDbfs(frame.data);
@@ -168,17 +179,28 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
         if (silent >= END_SILENCE_FRAMES) {
           const done = utter;
           utter = null;
-          if (voiced >= MIN_SPEECH_FRAMES) handleUtterance(done, identity);
+          if (voiced >= MIN_SPEECH_FRAMES) handleUtterance(done, identity, began);
           voiced = 0;
         }
       } else if (db >= ENERGY_DBFS) {
         utter = [...preRoll, pcm16k];
+        began = Date.now() - utter.length * CAPTURE_FRAME_MS;
         silent = 0;
         voiced = 1;
       }
       preRoll.push(pcm16k);
       if (preRoll.length > PRE_ROLL_FRAMES) preRoll.shift();
     }
+    flush(); // the person left mid-sentence
+    openUtterances.delete(flush);
+  }
+
+  // Ends every open utterance now and waits until all speech so far is transcribed.
+  const openUtterances = new Set();
+  async function drain() {
+    for (const flush of openUtterances) flush();
+    let seen;
+    do { seen = sttChain; await seen; } while (seen !== sttChain);
   }
 
   const room = new Room();
@@ -220,9 +242,14 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
         return res.end(JSON.stringify({ error: err.message }));
       }
     }
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname.endsWith('.js'))) {
+    if (req.method === 'GET' && url.pathname === '/livekit-client.js') {
+      res.setHeader('content-type', TYPES['.js']);
+      return res.end(await readFile(CLIENT_LIB));
+    }
+    if (req.method === 'GET' && (url.pathname === '/' || /\.(js|css)$/.test(url.pathname))) {
       const file = url.pathname === '/' ? 'index.html' : path.basename(url.pathname);
       try {
+        res.setHeader('content-security-policy', PAGE_POLICY);
         res.setHeader('content-type', TYPES[path.extname(file)] ?? 'application/octet-stream');
         return res.end(await readFile(path.join(WEB, file)));
       } catch { /* fall through to 404 */ }
@@ -236,6 +263,7 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
   return {
     url: `http://127.0.0.1:${port}/`,
     speak,
+    drain,
     async close() {
       interruptPlayback();
       server.close();
