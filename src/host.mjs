@@ -3,6 +3,9 @@
 // Endpointing is energy-based with debounce only: an utterance ends after END_SILENCE_MS of quiet,
 // and never before it, so nothing is force-sent. Barge-in cuts playback when the raw level stays loud.
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +15,7 @@ import { loadStt, transcribePcm16k } from './stt.mjs';
 import { loadParadee, synthesizeStream, SAMPLE_RATE as TTS_RATE } from './tts.mjs';
 import { modelDir } from './install.mjs';
 import { safeIdentity, utteranceLogLine } from './policy.mjs';
+import { SessionDesk, SessionError } from './session.mjs';
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'stack', 'web');
 const CLIENT_LIB = fileURLToPath(import.meta.resolve('livekit-client')).replace(/[^/\\]+$/, 'livekit-client.esm.mjs');
@@ -34,7 +38,7 @@ const MIN_SPEECH_FRAMES = Number(process.env.MIN_SPEECH_MS ?? 250) / CAPTURE_FRA
 const END_SILENCE_FRAMES = Number(process.env.END_SILENCE_MS ?? 800) / CAPTURE_FRAME_MS;
 const PRE_ROLL_FRAMES = 20;
 const ECHO_TAIL_MS = 800;
-const SPEAK_BODY_MAX = 64 * 1024;
+const BODY_MAX = 64 * 1024;
 
 // Windowed-sinc low-pass (7.2 kHz cutoff at 48 kHz, Hann window, 96 taps) so energy above 8 kHz
 // cannot fold into the speech band when decimating by 3.
@@ -80,7 +84,7 @@ function rawDbfs(pcm48) {
   return rms > 0 ? 20 * Math.log10(rms) : -Infinity;
 }
 
-export async function startVoiceHost({ home, livekit, port, onHeard, log = console.log }) {
+export async function startVoiceHost({ home, livekit, page, engine, onHeard, log = console.log }) {
   const [stt, tts] = await Promise.all([
     loadStt(modelDir(home, 'stt')),
     loadParadee(modelDir(home, 'tts')),
@@ -128,7 +132,7 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
     return job;
   }
 
-  async function handleUtterance(frames, identity, start) {
+  async function handleUtterance(frames, identity, start, deliver) {
     const total = frames.reduce((n, f) => n + f.length, 0);
     const pcm = new Int16Array(total);
     let off = 0;
@@ -137,13 +141,14 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
       const heard = (await transcribeQueued(pcm)).trim();
       if (!heard) return;
       log(utteranceLogLine(heard, total, STT_RATE));
-      onHeard?.(heard, identity, start, start + (total / STT_RATE) * 1000);
+      deliver?.(heard, identity, start, start + (total / STT_RATE) * 1000);
     } catch (err) {
       log(`utterance failed: ${err.message}`);
     }
   }
 
-  async function listen(track, identity) {
+  // `duplex`: the host speaks in this room too, so its own voice must be kept out of what it hears.
+  async function listen(track, identity, { deliver, duplex }) {
     const stream = new AudioStream(track, { sampleRate: CAPTURE_RATE, numChannels: 1, frameSizeMs: CAPTURE_FRAME_MS });
     const decimate = makeDecimator();
     const preRoll = [];
@@ -153,7 +158,7 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
     let voiced = 0;
     let bargeCount = 0;
     const flush = () => {
-      if (utter && voiced >= MIN_SPEECH_FRAMES) handleUtterance(utter, identity, began);
+      if (utter && voiced >= MIN_SPEECH_FRAMES) handleUtterance(utter, identity, began, deliver);
       utter = null;
       voiced = 0;
     };
@@ -161,7 +166,7 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
     for await (const frame of stream) {
       const pcm16k = decimate(frame.data);
       const db = rawDbfs(frame.data);
-      if (Date.now() < speakingUntil) {
+      if (duplex && Date.now() < speakingUntil) {
         bargeCount = db >= BARGE_DBFS ? bargeCount + 1 : 0;
         if (bargeCount < BARGE_FRAMES) {
           preRoll.push(pcm16k);
@@ -179,7 +184,7 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
         if (silent >= END_SILENCE_FRAMES) {
           const done = utter;
           utter = null;
-          if (voiced >= MIN_SPEECH_FRAMES) handleUtterance(done, identity, began);
+          if (voiced >= MIN_SPEECH_FRAMES) handleUtterance(done, identity, began, deliver);
           voiced = 0;
         }
       } else if (db >= ENERGY_DBFS) {
@@ -203,70 +208,173 @@ export async function startVoiceHost({ home, livekit, port, onHeard, log = conso
     do { seen = sttChain; await seen; } while (seen !== sttChain);
   }
 
-  const room = new Room();
-  room.on(RoomEvent.TrackSubscribed, (track, _pub, participant) => {
-    if (track.kind === TrackKind.KIND_AUDIO && participant.identity !== livekit.identity) listen(track, participant.identity);
+  async function token(identity, room) {
+    const at = new AccessToken(livekit.key, livekit.secret, { identity, ttl: '4h' });
+    at.addGrant({ roomJoin: true, room, canPublish: true, canSubscribe: true });
+    return at.toJwt();
+  }
+
+  async function join(name, how) {
+    const room = new Room();
+    room.on(RoomEvent.TrackSubscribed, (track, _pub, participant) => {
+      if (track.kind === TrackKind.KIND_AUDIO && participant.identity !== livekit.identity) listen(track, participant.identity, how);
+    });
+    await room.connect(livekit.url, await token(livekit.identity, name), { autoSubscribe: true });
+    log(`joined ${name} as ${livekit.identity}`);
+    return room;
+  }
+
+  // Each captured session gets a room of its own. The host only listens there, and leaves when the capture ends, so the two
+  // people can go on talking without it.
+  const desk = new SessionDesk({
+    engineUrl: engine, drain, log,
+    async openRoom(id) {
+      const name = `${livekit.room}-${id}`;
+      const room = await join(name, { duplex: false, deliver: (text, from, start, end) => desk.turn({ text, from, start, end }) });
+      let left = false;
+      return {
+        name,
+        present: () => (left ? [] : [...room.remoteParticipants.values()].map((p) => p.identity)),
+        leave() { if (!left) { left = true; room.disconnect().catch(() => {}); } },
+      };
+    },
   });
-  const at = new AccessToken(livekit.key, livekit.secret, { identity: livekit.identity });
-  at.addGrant({ roomJoin: true, room: livekit.room, canPublish: true, canSubscribe: true });
-  await room.connect(livekit.url, await at.toJwt(), { autoSubscribe: true });
-  log(`joined ${livekit.room} as ${livekit.identity}`);
+
+  const room = await join(livekit.room, { duplex: true, deliver: onHeard });
 
   source = new AudioSource(TTS_RATE, 1);
   const track = LocalAudioTrack.createAudioTrack('voice-host', source);
   await room.localParticipant.publishTrack(track, new TrackPublishOptions({ source: TrackSource.SOURCE_MICROPHONE }));
 
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
-    if (req.method === 'GET' && url.pathname === '/token') {
+  const linkFor = (keys) => ({ clinician: `${page.local}/#key=${keys.clinician}`, client: `${page.base}/#key=${keys.client}` });
+
+  async function body(req) {
+    // A JSON content type cannot be sent by another site's page without this server's permission, which it never gives.
+    if (!/^application\/json\b/.test(req.headers['content-type'] ?? '')) throw new SessionError(415, 'send JSON');
+    let raw = '';
+    for await (const chunk of req) {
+      raw += chunk;
+      if (raw.length > BODY_MAX) throw new SessionError(413, 'body too large');
+    }
+    try { return JSON.parse(raw || '{}'); } catch { throw new SessionError(400, 'not JSON'); }
+  }
+
+  const only = (role, wanted) => { if (role !== wanted) throw new SessionError(403, 'This link cannot do that.'); };
+  const ACTIONS = {
+    agree: ['client', () => desk.agree()],
+    decline: ['client', () => desk.drop('declined')],
+    start: ['clinician', () => desk.start()],
+    end: ['clinician', () => desk.end()],
+    send: ['clinician', () => desk.send()],
+    discard: ['clinician', () => desk.drop('discarded')],
+  };
+
+  // Answers one API request, or returns undefined if the path is not one.
+  async function api(req, url) {
+    const at = `${req.method} ${url.pathname}`;
+    const role = desk.role(req.headers['x-room-key']);
+    if (at === 'POST /session/open') {
+      const { ticket } = await body(req);
+      if (typeof ticket !== 'string') throw new SessionError(400, 'That is not a capture code.');
+      const keys = await desk.open({ ticket });
+      return { key: keys.clinician };
+    }
+    if (at === 'GET /session') {
+      if (!role) throw new SessionError(403, 'This link is no longer in use.');
+      return { ...desk.view(role), ...(role === 'clinician' ? { clientLink: linkFor(desk.keys()).client } : {}) };
+    }
+    const action = req.method === 'POST' && url.pathname.startsWith('/session/') && ACTIONS[url.pathname.slice(9)];
+    if (action) {
+      await body(req);
+      only(role, action[0]);
+      await action[1]();
+      return desk.view(role);
+    }
+    if (at === 'GET /token') {
+      // The page reaches LiveKit through this server unless the operator runs their own.
+      const via = livekit.external ? { url: livekit.url } : {};
+      if (req.headers['x-room-key']) {
+        if (!role) throw new SessionError(403, 'This link is no longer in use.');
+        return { ...via, identity: role, token: await token(role, desk.s.room.name) };
+      }
+      if (page.remote) throw new SessionError(403, 'Open the link you were given.');
       const identity = safeIdentity(url.searchParams.get('identity'));
-      const browser = new AccessToken(livekit.key, livekit.secret, { identity });
-      browser.addGrant({ roomJoin: true, room: livekit.room, canPublish: true, canSubscribe: true });
-      res.setHeader('content-type', 'application/json');
-      return res.end(JSON.stringify({ url: livekit.url, token: await browser.toJwt() }));
+      return { ...via, identity, token: await token(identity, livekit.room) };
     }
-    if (req.method === 'GET' && url.pathname === '/health') return res.end('ok');
-    if (req.method === 'POST' && url.pathname === '/speak') {
-      let body = '';
-      for await (const chunk of req) {
-        body += chunk;
-        if (body.length > SPEAK_BODY_MAX) { res.statusCode = 413; return res.end('{"error":"body too large"}'); }
+    if (at === 'POST /speak') {
+      if (page.remote) throw new SessionError(403, 'not available');
+      const { text } = await body(req);
+      if (typeof text !== 'string' || !text) throw new SessionError(400, 'text required');
+      await speak(text);
+      return { ok: true };
+    }
+    return undefined;
+  }
+
+  const handler = async (req, res) => {
+    const json = (status, value) => { res.statusCode = status; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('referrer-policy', 'no-referrer');
+    res.setHeader('cache-control', 'no-store');
+    try {
+      if (!page.hosts.includes(req.headers.host)) return json(421, { error: 'unknown host' }); // a rebound DNS name is not this server
+      const url = new URL(req.url, 'http://localhost');
+      if (req.method === 'GET' && url.pathname === '/health') return res.end('ok');
+      const answer = await api(req, url);
+      if (answer !== undefined) return json(200, answer);
+      if (req.method === 'GET' && url.pathname === '/livekit-client.js') {
+        res.setHeader('content-type', TYPES['.js']);
+        return res.end(await readFile(CLIENT_LIB));
       }
-      try {
-        const { text } = JSON.parse(body || '{}');
-        if (!text) { res.statusCode = 400; return res.end('{"error":"text required"}'); }
-        await speak(text);
-        return res.end('{"ok":true}');
-      } catch (err) {
-        res.statusCode = 500;
-        return res.end(JSON.stringify({ error: err.message }));
+      if (req.method === 'GET' && (url.pathname === '/' || /^\/[a-z]+\.(js|css)$/.test(url.pathname))) {
+        const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+        const data = await readFile(path.join(WEB, file)).catch(() => null);
+        if (data) {
+          res.setHeader('content-security-policy', PAGE_POLICY);
+          res.setHeader('content-type', TYPES[path.extname(file)] ?? 'application/octet-stream');
+          return res.end(data);
+        }
       }
+      return json(404, { error: 'not found' });
+    } catch (err) {
+      if (!(err instanceof SessionError)) log(`request failed: ${err.message}`);
+      return json(err instanceof SessionError ? err.status : 500, { error: err instanceof SessionError ? err.message : 'internal error' });
     }
-    if (req.method === 'GET' && url.pathname === '/livekit-client.js') {
-      res.setHeader('content-type', TYPES['.js']);
-      return res.end(await readFile(CLIENT_LIB));
-    }
-    if (req.method === 'GET' && (url.pathname === '/' || /\.(js|css)$/.test(url.pathname))) {
-      const file = url.pathname === '/' ? 'index.html' : path.basename(url.pathname);
-      try {
-        res.setHeader('content-security-policy', PAGE_POLICY);
-        res.setHeader('content-type', TYPES[path.extname(file)] ?? 'application/octet-stream');
-        return res.end(await readFile(path.join(WEB, file)));
-      } catch { /* fall through to 404 */ }
-    }
-    res.statusCode = 404;
-    res.end();
+  };
+
+  const server = page.tls
+    ? https.createServer({ cert: readFileSync(page.tls.cert), key: readFileSync(page.tls.key) }, handler)
+    : http.createServer(handler);
+  // LiveKit's signalling passes through here, so another computer needs one HTTPS address. LiveKit checks the token.
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    if (livekit.external || !page.hosts.includes(req.headers.host) || !/^\/rtc(\/|\?|$)/.test(req.url)) return socket.destroy();
+    const up = net.connect(Number(new URL(livekit.url).port), '127.0.0.1', () => {
+      const lines = req.rawHeaders.reduce((l, v, i) => (i % 2 ? [...l.slice(0, -1), `${l.at(-1)}: ${v}`] : [...l, v]), []);
+      up.write(`${req.method} ${req.url} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`);
+      if (head.length) up.write(head);
+      up.pipe(socket).pipe(up);
+    });
+    up.on('error', () => socket.destroy());
+    socket.on('close', () => up.destroy());
+    up.on('close', () => socket.destroy());
   });
-  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
-  log(`voice page and /speak on http://127.0.0.1:${port}`);
+  await new Promise((resolve) => server.listen(page.port, page.bind, resolve));
+  log(`voice page on ${page.base}`);
 
   return {
-    url: `http://127.0.0.1:${port}/`,
+    url: `${page.local}/`,
     speak,
-    drain,
+    session: {
+      open: async (args) => linkFor(await desk.open(args)),
+      save: ({ file }) => desk.save((vtt) => writeFileSync(file, vtt, { mode: 0o600, flag: 'wx' })),
+      discard: () => desk.drop('discarded'),
+      status: () => (desk.s ? `${desk.s.state}${desk.s.outcome ? ` (${desk.s.outcome})` : ''}, ${desk.s.turns.length} turns held` : 'none'),
+    },
     async close() {
       interruptPlayback();
       server.close();
+      desk.s?.room.leave();
       await room.disconnect();
     },
   };

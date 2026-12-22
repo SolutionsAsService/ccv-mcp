@@ -4,10 +4,54 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Voice room</title>
 <link rel="stylesheet" href="style.css">
-<h1>Voice room</h1>
-<p id="who">What you say in this room is turned into text on the computer that runs it.</p>
-<p class="row"><button id="join">Join</button> <button id="leave" disabled>Leave</button> <button id="share" disabled>Share screen audio</button></p>
-<p id="status" role="status">Not connected</p>
-<div id="audio"></div>
+<main>
+  <p id="state" class="state" role="status" data-on="no">Not being written down</p>
+
+  <section id="room">
+    <h1>Voice room</h1>
+    <p>What you say in this room is turned into text on the computer that runs it.</p>
+    <p class="row"><button id="join" class="main">Join</button> <button id="share" disabled>Share screen audio</button></p>
+  </section>
+
+  <section id="client" hidden>
+    <h1>Your session</h1>
+    <div id="ask">
+      <p>Your clinician would like to have this session written down.</p>
+      <ul>
+        <li>What you both say is turned into text on your clinic's computer. The sound is not kept.</li>
+        <li>The text is used to check how closely the session followed its treatment plan. It is not a test of you.</li>
+        <li>You can say no, and still talk.</li>
+        <li>You can stop it while you talk. If you do, what has been written down is deleted.</li>
+      </ul>
+      <p class="row"><button id="agree" class="main">I agree. Join the call</button> <button id="refuse">No. Just join the call</button></p>
+    </div>
+    <div id="talk" hidden>
+      <p id="clientNote"></p>
+      <p class="row"><button id="stop">Stop writing it down</button></p>
+      <p id="sure" class="box" hidden>Everything written down so far will be deleted. You can go on talking.<br><span class="row"><button id="stopYes" class="main">Yes, stop and delete</button> <button id="stopNo">Keep going</button></span></p>
+    </div>
+  </section>
+
+  <section id="clinician" hidden>
+    <h1>Session capture</h1>
+    <ol class="steps">
+      <li id="s1"><b>Send your client their link.</b> It works for this session only.
+        <span class="row"><input id="link" readonly aria-label="Client's link"> <button id="copy">Copy link</button></span></li>
+      <li id="s2"><b>Join with your microphone.</b> Use headphones, so your client's voice does not reach your microphone.
+        <span class="row"><button id="clinJoin" class="main">Join the call</button></span></li>
+      <li id="s3"><b>Wait for your client.</b> <span id="clientState">Not here yet.</span></li>
+      <li id="s4"><b>Start.</b> <span id="startNote">Nothing is written down before this.</span>
+        <span class="row"><button id="start" class="main" disabled>Start writing it down</button></span></li>
+      <li id="s5"><b>Finish.</b> <span id="count">No turns yet.</span>
+        <span class="row"><button id="end" class="main" disabled>End and send</button> <button id="again" hidden>Try sending again</button> <button id="discard" disabled>Delete it</button></span>
+        <span id="sureDelete" class="box" hidden>Delete what has been written down? It cannot be brought back.<br><span class="row"><button id="discardYes" class="main">Yes, delete it</button> <button id="discardNo">Keep it</button></span></span></li>
+    </ol>
+  </section>
+
+  <p id="note" role="alert"></p>
+  <p class="row"><button id="mute" hidden aria-pressed="false">Mute my microphone</button> <button id="leave" hidden>Leave the call</button></p>
+  <p id="status" role="status">Not connected</p>
+  <div id="audio"></div>
+</main>
 <script type="module" src="app.js"></script>
 </html>

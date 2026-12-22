@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { livekitConfig, safeIdentity, sessionVtt, utteranceLogLine, offline } from '../src/policy.mjs';
+import { engineUrl, livekitConfig, livekitServerEnv, pageConfig, safeIdentity, sessionVtt, utteranceLogLine, offline } from '../src/policy.mjs';
 import { MODEL_FILES, ensureModels, ensureLiveKit } from '../src/install.mjs';
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
@@ -23,11 +23,37 @@ test('no log call in the source interpolates transcribed text', () => {
   }
 });
 
-test('local dev server may use the dev key pair', () => {
-  const c = livekitConfig({}, 7880);
-  assert.equal(c.url, 'ws://127.0.0.1:7880');
-  assert.equal(c.key, 'devkey');
-  assert.equal(c.external, false);
+test('the room server ccv starts gets new random keys each time', () => {
+  const a = livekitConfig({}, 7880), b = livekitConfig({}, 7880);
+  assert.equal(a.url, 'ws://127.0.0.1:7880');
+  assert.equal(a.external, false);
+  assert.ok(a.secret.length >= 32 && a.secret !== b.secret && a.key !== 'devkey');
+  const env = livekitServerEnv(a, 7880);
+  assert.equal(env.LIVEKIT_KEYS, `${a.key}: ${a.secret}`);
+  assert.deepEqual(JSON.parse(env.LIVEKIT_CONFIG).bind_addresses, ['127.0.0.1']);
+  // A computer with two networks answers only on the one it told the client about. Behind a router the address is not its own.
+  const rtc = (ip) => JSON.parse(livekitServerEnv(a, 7880, ip, '127.0.0.1', { wifi: [{ address: '10.0.0.2' }], cable: [{ address: '192.168.1.5' }] }).LIVEKIT_CONFIG).rtc;
+  assert.deepEqual(rtc('10.0.0.2').ips, { includes: ['10.0.0.2/32'] });
+  assert.equal(rtc('203.0.113.9').ips, undefined);
+});
+
+test('the page leaves this computer only over HTTPS', () => {
+  assert.equal(pageConfig({}).bind, '127.0.0.1');
+  assert.equal(pageConfig({}).remote, false);
+  assert.throws(() => pageConfig({ CCV_BIND: '0.0.0.0' }), /CCV_PUBLIC_URL/);
+  assert.throws(() => pageConfig({ CCV_BIND: '0.0.0.0', CCV_PUBLIC_URL: 'https://v.example', CCV_NODE_IP: '10.0.0.2' }), /CCV_TLS_CERT/);
+  assert.throws(() => pageConfig({ CCV_PUBLIC_URL: 'http://v.example' }), /https/);
+  assert.throws(() => pageConfig({ CCV_PUBLIC_URL: 'https://v.example' }), /CCV_NODE_IP/);
+  const p = pageConfig({ CCV_PUBLIC_URL: 'https://v.example/', CCV_NODE_IP: '10.0.0.2' });
+  assert.equal(p.base, 'https://v.example');
+  assert.ok(p.hosts.includes('v.example'));
+});
+
+test('session words are never sent to an engine over plain HTTP on a network', () => {
+  assert.equal(engineUrl({}), null);
+  assert.equal(engineUrl({ CCV_ENGINE_URL: 'http://127.0.0.1:8766/mcp' }), 'http://127.0.0.1:8766');
+  assert.equal(engineUrl({ CCV_ENGINE_URL: 'https://engine.example' }), 'https://engine.example');
+  for (const bad of ['http://engine.example', 'http://127.evil.example', 'ftp://127.0.0.1']) assert.throws(() => engineUrl({ CCV_ENGINE_URL: bad }), /https/);
 });
 
 test('an external LiveKit server needs real keys', () => {

@@ -20,9 +20,11 @@ const browsers = [];
 try {
   console.log(await call('voice_start'));
   result.refusedWithoutConsent = (await call('voice_session_start', { client_agreed_to_recording: false })).startsWith('not started');
+  const opened = await call('voice_session_start', { client_agreed_to_recording: true });
+  const link = { clinician: opened.match(/Clinician: (\S+)/)[1], client: opened.match(/Client: (\S+)/)[1] };
   const outside = [];
   const pages = {};
-  // Load both pages first, start capturing, then join, so both microphones start together.
+  // Load both pages first, then join, so both microphones start together.
   for (const [as, wav] of [['clinician', clinician], ['client', client]]) {
     const b = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${path.resolve(wav)}%noloop`, '--autoplay-policy=no-user-gesture-required'] });
     browsers.push(b);
@@ -30,19 +32,26 @@ try {
     page.on('request', (r) => { if (!['127.0.0.1', 'localhost'].includes(new URL(r.url()).hostname)) outside.push(r.url()); });
     page.on('websocket', (w) => { if (!['127.0.0.1', 'localhost'].includes(new URL(w.url()).hostname)) outside.push(w.url()); });
     page.on('pageerror', (e) => console.log(`${as} page error: ${e.message}`));
-    await page.goto(`http://127.0.0.1:${process.env.CCV_PORT ?? 8800}/?as=${as}`);
+    await page.goto(link[as]);
     pages[as] = page;
   }
-  console.log(await call('voice_session_start', { client_agreed_to_recording: true }));
-  await Promise.all(Object.values(pages).map((p) => p.click('#join')));
-  await sleep(3000);
-  for (const [as, p] of Object.entries(pages)) console.log(as, await p.textContent('#status'));
+  result.startWaitsForTheClient = await pages.clinician.isDisabled('#start');
+  await Promise.all([pages.clinician.click('#clinJoin'), pages.client.click('#agree')]);
+  await pages.clinician.waitForFunction(() => !document.getElementById('start').disabled, null, { timeout: 15000 });
+  await pages.clinician.click('#start');
+  for (const [as, p] of Object.entries(pages)) console.log(as, await p.textContent('#status'), '|', await p.textContent('#state'));
   await sleep(Number(seconds) * 1000);
   console.log(await call('voice_session_end', { file: out }));
   const logs = JSON.parse(await call('voice_status')).logs.join('\n');
   result.outsideRequests = outside;
   if (process.env.BARGE) {
-    // Someone is still talking: start a long reply and see that their voice cuts it off.
+    // The open room, where the assistant speaks: someone talks over a long reply, and their voice cuts it off.
+    await pages.clinician.goto('about:blank');
+    await pages.clinician.evaluate(() => sessionStorage?.clear()).catch(() => {});
+    const talker = await browsers[0].newPage();
+    await talker.goto(link.clinician.split('#')[0]);
+    await talker.click('#join');
+    await sleep(Number(process.env.BARGE) * 1000);
     const t = Date.now();
     await call('voice_speak', { text: 'This is a long reply that should be cut short. '.repeat(12) });
     result.replySeconds = (Date.now() - t) / 1000;

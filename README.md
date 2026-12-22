@@ -7,9 +7,9 @@ Realtime voice for Claude Code: a LiveKit room you join from the browser, speech
 Add the server to Claude Code (`.mcp.json` in the project, or `claude mcp add ccv -- npx -y github:SolutionsAsService/ccv-mcp#<commit>`). Pin a commit: without one, `npx` runs whatever the default branch holds at start, then from the session:
 
 1. `voice_setup`: installs LiveKit and downloads the models in the background (about 1 GB once).
-2. `voice_start`: starts LiveKit (dev mode) and the voice host. Open the printed page (http://127.0.0.1:8800/) and click join.
-3. `voice_heard` lists what was said; `voice_speak` replies. Long replies stream sentence by sentence.
-4. `voice_session_start` / `voice_session_end` capture a two-person session (below).
+2. `voice_start`: starts LiveKit and the voice host. Open the printed page (http://127.0.0.1:8800/) and click join.
+3. `voice_heard` (open room only) lists what was said; `voice_speak` replies. Long replies stream sentence by sentence.
+4. `voice_session_start` opens a private two-person session and returns a link for each person (below).
 5. `voice_status` shows setup progress and recent logs; `voice_stop` shuts the stack down.
 
 ## Configuration
@@ -20,10 +20,15 @@ Add the server to Claude Code (`.mcp.json` in the project, or `claude mcp add cc
 | --- | --- | --- |
 | `HF_TOKEN` | none | Faster Hugging Face downloads (sent as an Authorization header) |
 | `LIVEKIT_URL` | started locally | Use an existing LiveKit server instead of starting one |
-| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `devkey` / `secret` | Keys for the room. The dev pair works only with the local dev server; with `LIVEKIT_URL` both are required and the dev pair is refused |
+| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | made new at each start | Keys for the room. With `LIVEKIT_URL` both are required, and LiveKit's published dev pair is refused |
 | `CCV_OFFLINE` | unset | `1`: never download. Setup uses only the LiveKit binary and models already staged in `CCV_HOME` |
 | `LK_ROOM` | `lk-voice` | Room name |
-| `CCV_PORT` | `8800` | Voice page and host port (127.0.0.1) |
+| `CCV_PORT` | `8800` | Voice page and host port |
+| `CCV_ENGINE_URL` | none | The Fidelity Engine that receives sessions, for example `http://127.0.0.1:8766`. Must be https unless it is on this computer |
+| `CCV_BIND` | `127.0.0.1` | Address the page listens on. Anything else needs the next four |
+| `CCV_PUBLIC_URL` | none | The https address people open, for example `https://voice.clinic.example:8800` |
+| `CCV_TLS_CERT` / `CCV_TLS_KEY` | none | Certificate and key files for that address |
+| `CCV_NODE_IP` | none | This computer's address as the client reaches it, for the sound |
 | `CCV_HOME` | `./.ccv` | Where binaries and models live |
 | `END_SILENCE_MS` | `800` | Quiet time that ends an utterance (debounce only, nothing is force-sent) |
 | `MIN_SPEECH_MS` | `250` | Shorter bursts (clicks, knocks) are dropped |
@@ -51,23 +56,48 @@ For use where speech can be protected health information:
 - STT: `velddev/Underdog-Bark-3.0-Clean-sherpa-onnx` (int8 encoder, decoder, joiner, tokens).
 - TTS: `sahilmahendrakar/Paradee-8M-v1.1` (`onnx/paradee_int8.onnx`, `config.json`).
 
-## Capturing a session (0.3.0)
+## A session with a client (0.4.0)
 
-For a clinician and a client who have both agreed to it. Each person joins from their own microphone, so the transcript knows who
-spoke because it knows who joined.
+Each person joins from their own microphone, so the transcript knows who spoke because it knows who joined.
 
-1. `voice_session_start` with `client_agreed_to_recording: true`. Without it the call is refused.
-2. The clinician opens `http://127.0.0.1:8800/?as=clinician`, the client `http://127.0.0.1:8800/?as=client`.
-3. `voice_session_end` writes a WebVTT file with times and speakers, readable only by your account, and never over an existing file.
-   `discard: true` throws the session away. Until then it lives in memory only.
-4. Put the file into the Fidelity Engine, then delete it: it holds the words in plain text.
+**From the Clinician Workspace** (`ccv room` running, with `CCV_ENGINE_URL` set):
 
-The page loads nothing from outside the computer: the LiveKit client is served by the host.
+1. The clinician records the client's consent in the Workspace, which opens this page with a one-use code from the Fidelity Engine.
+2. The page gives the clinician a link to send to the client. The client reads what will happen and agrees or refuses on their own screen.
+   After refusing they can still talk, and nothing is written down.
+3. The clinician presses start. Both pages say the whole time that the talk is being written down. The client can stop at any point, which deletes it.
+4. **End and send** hands the transcript to the engine. It never touches a file. If the engine is down the transcript stays in memory, and the button sends it again.
+
+The code and the links are in the part of the address after `#`, which browsers do not send to servers or write in logs. The room does not learn the
+clinician's name or the session's id. The assistant never sees the words, and cannot speak into a session.
+
+**Without the Workspace:** `voice_session_start` with `client_agreed_to_recording: true` returns the two links, and `voice_session_end` writes a WebVTT file, readable
+only by your account and never over an existing file. `discard: true` throws the session away. Delete the file once you have used it: it holds the words in plain text.
+
+### A client on another computer
+
+Set the five variables above, and open `CCV_PORT` (tcp), 7881 (tcp) and 7882 (udp) in the firewall. LiveKit's own port stays closed: the page passes its
+messages through. The client needs only a browser. The certificate must be one their browser already trusts. With a remote client, `/speak` is off.
 
 ## What has been measured
 
 `node test/live/run.mjs clinician.wav client.wav <seconds> out.vtt` joins a real room with two browsers whose microphones play recordings.
-`BARGE=1` also checks spoken replies. On 22 December 2026, with the first three minutes of one consultation from
+`BARGE=1` also checks spoken replies.
+
+**A whole session with the Workspace and the engine** (0.4.0, 22 December 2026; the Workspace's `tests/live/capture.mjs`). Five minutes, 46 turns, with the client's browser on
+a second network that could reach this computer and nothing else:
+
+| Check | Result |
+| --- | --- |
+| Consent, client's agreement, capture, handover, score, report | 15 of 15 checks; 16 of 16 with the engine turned off before the handover |
+| Marks compared with the typed script | the same on all 12 items |
+| Words heard wrong | 11 of 698. The voices were computer-made and clear, so expect far worse from people |
+| Handover after pressing end | under 0.1 s |
+| Spoken words found in logs or unencrypted files | none |
+
+The second network was a separate network address on the same hardware, not a second physical computer, and its certificate was made for the test.
+
+**Capture alone** (0.3.0). On 22 December 2026, with the first three minutes of one consultation from
 [PriMock57](https://github.com/babylonhealth/primock57) (mock GP consultations, CC BY 4.0):
 
 | Check | Result |
@@ -84,5 +114,6 @@ sharing a microphone's sound, long sessions, accents.
 
 ## Not built
 
-A client joining from another computer. The room and page listen on this machine only; a second device needs an encrypted address and
-real room keys.
+- **A relay (TURN).** A client whose network blocks ports 7881 and 7882 cannot join.
+- **Phone calls, group sessions and children's sessions.**
+- **Surviving a crash.** A session lives in memory until it is sent. If the computer stops, it is lost.

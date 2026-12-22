@@ -5,8 +5,9 @@
 //   voice_status  setup progress, host state, recent log lines (never spoken words)
 //   voice_speak   say text in the room (streams per sentence)
 //   voice_heard   recent utterances the host transcribed
-//   voice_session_start / voice_session_end   capture a whole session, one voice per person, as WebVTT
-import { mkdirSync, appendFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+//   voice_session_start / voice_session_end   capture a whole session, one voice per person
+// `ccv room` runs the same stack for a clinician, with no MCP client.
+import { mkdirSync, appendFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +17,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { loadDotEnv } from './env.mjs';
-import { livekitConfig, sessionVtt } from './policy.mjs';
+import { engineUrl, livekitConfig, livekitServerEnv, pageConfig } from './policy.mjs';
 const HEARD_KEEP = 50;
 const LOG_KEEP = 200;
 const LIVEKIT_PORT = 7880;
@@ -29,7 +30,6 @@ const state = {
   livekit: null,
   host: null,
   heard: [],
-  session: null, // { startedAt, turns } while a session is being captured; held in memory only
   logs: [],
 };
 
@@ -117,11 +117,12 @@ async function waitForPort(port, ms) {
   return false;
 }
 
-// Starts LiveKit in dev mode. Docker is used when the binary install fell back to a container.
-async function startLiveKit(install) {
+// Starts LiveKit with this run's own keys. Docker is used when the binary install fell back to a container.
+async function startLiveKit(install, livekit) {
+  const env = livekitServerEnv(livekit, LIVEKIT_PORT, process.env.CCV_NODE_IP, install.docker ? '0.0.0.0' : '127.0.0.1');
   const child = install.docker
-    ? spawn('docker', ['run', '--rm', '-p', '7880:7880', '-p', '7881:7881', '-p', '7882:7882/udp', 'livekit/livekit-server', '--dev', '--bind', '0.0.0.0'], { stdio: ['ignore', 'pipe', 'pipe'] })
-    : spawn(install.cmd, ['--dev', '--bind', '127.0.0.1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ? spawn('docker', ['run', '--rm', '-p', '127.0.0.1:7880:7880', '-p', '7881:7881', '-p', '7882:7882/udp', '-e', 'LIVEKIT_KEYS', '-e', 'LIVEKIT_CONFIG', 'livekit/livekit-server'], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+    : spawn(install.cmd, [], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const relay = (d) => String(d).split(/\r?\n/).filter(Boolean).forEach((l) => noisy(l) ? quietLog('livekit', l) : log(`livekit: ${l}`));
   child.stdout.on('data', relay);
   child.stderr.on('data', relay);
@@ -147,17 +148,16 @@ function startHostChild(config) {
     let nextId = 0;
     child.on('message', (msg) => {
       if (msg.type === 'log') (noisy(msg.line) ? quietLog('host', msg.line) : log(`host: ${msg.line}`));
-      if (msg.type === 'ready') resolve({ child, url: msg.url, speak: (t) => ask(child, pendingSpeech, nextId++, { type: 'speak', text: t }), drain: () => ask(child, pendingSpeech, nextId++, { type: 'drain' }) });
+      if (msg.type === 'ready') resolve({ child, url: msg.url, speak: (t) => ask(child, pendingSpeech, nextId++, { type: 'speak', text: t }), session: (op, args) => ask(child, pendingSpeech, nextId++, { type: 'session', op, args }) });
       if (msg.type === 'error') reject(new Error(msg.message));
       if (msg.type === 'heard') {
         state.heard.push({ at: msg.at, from: msg.from, text: msg.text });
         if (state.heard.length > HEARD_KEEP) state.heard.shift();
-        if (state.session && msg.start >= state.session.startedAt - 1000) state.session.turns.push({ from: msg.from, start: msg.start, end: msg.end, text: msg.text });
       }
       if (msg.type === 'spoke') {
         const done = pendingSpeech.get(msg.id);
         pendingSpeech.delete(msg.id);
-        if (done) msg.error ? done.reject(new Error(msg.error)) : done.resolve();
+        if (done) msg.error ? done.reject(new Error(msg.error)) : done.resolve(msg.value);
       }
     });
     child.on('exit', (code) => {
@@ -178,20 +178,21 @@ function ask(child, pending, id, message) {
 
 async function start() {
   if (state.host) return `already running at ${state.host.url}`;
+  const page = pageConfig(process.env); // refuse an unsafe address before anything is started
+  const engine = engineUrl(process.env);
   await ensureSetup();
   const livekit = livekitConfig(process.env, LIVEKIT_PORT);
   if (!livekit.external) {
     if (await portOpen(LIVEKIT_PORT)) {
       throw new Error(`port ${LIVEKIT_PORT} is already in use; stop that server or set LIVEKIT_URL to use it`);
     }
-    state.livekit = await startLiveKit(state.install);
+    state.livekit = await startLiveKit(state.install, livekit);
   }
-  const port = Number(process.env.CCV_PORT ?? 8800);
-  if (await portOpen(port)) throw new Error(`port ${port} is already in use; set CCV_PORT to another port`);
-  const host = await startHostChild({ home: state.home, livekit, port });
+  if (await portOpen(page.port)) throw new Error(`port ${page.port} is already in use; set CCV_PORT to another port`);
+  const host = await startHostChild({ home: state.home, livekit, page, engine });
   state.host = host;
   openPage(host.url);
-  return `voice host running. Open ${host.url} and click join.`;
+  return `voice host running at ${host.url}`;
 }
 
 async function stop() {
@@ -204,7 +205,7 @@ async function stop() {
   return 'voice stack stopped';
 }
 
-function status() {
+async function status() {
   return JSON.stringify({
     setup: state.setup.status,
     setupDetail: state.setup.detail,
@@ -214,12 +215,12 @@ function status() {
     livekit: state.livekit ? 'running (started by ccv)' : process.env.LIVEKIT_URL ? 'external' : 'stopped',
     host: state.host ? state.host.url : 'stopped',
     heard: state.heard.length,
-    session: state.session ? `capturing, ${state.session.turns.length} turns` : 'none',
+    session: state.host ? await state.host.session('status') : 'none',
     logs: state.logs.slice(-20),
   }, null, 2);
 }
 
-export async function main() {
+export async function main(mode) {
   const cwd = process.cwd();
   const loaded = loadDotEnv(cwd);
   state.home = process.env.CCV_HOME ?? path.join(cwd, '.ccv');
@@ -227,7 +228,15 @@ export async function main() {
   if (loaded.length) log(`loaded from .env: ${loaded.join(', ')}`);
   ensureSetup().catch(() => {});
 
-  const server = new McpServer({ name: 'ccv', version: '0.3.0' });
+  if (mode === 'room') {
+    const shutdown = async () => { await stop().catch(() => {}); process.exit(0); };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+    process.stdout.write(`${await start()}\n`);
+    return;
+  }
+
+  const server = new McpServer({ name: 'ccv', version: '0.4.0' });
 
   server.registerTool('voice_setup', {
     description: 'Install LiveKit and download the speech models in the background. Runs automatically at launch; use this only to retry after an error.',
@@ -250,7 +259,7 @@ export async function main() {
   server.registerTool('voice_status', {
     description: 'Setup progress, host and LiveKit state, and recent log lines. Logs carry sizes and states, never spoken words; use voice_heard for those.',
     inputSchema: {},
-  }, async () => text(status()));
+  }, async () => text(await status()));
 
   server.registerTool('voice_speak', {
     description: 'Say text in the voice room. Long text streams sentence by sentence.',
@@ -267,34 +276,28 @@ export async function main() {
   }, async ({ since = 0 }) => text(JSON.stringify(state.heard.filter((u) => u.at > since), null, 2)));
 
   server.registerTool('voice_session_start', {
-    description: 'Start capturing a session. Give the clinician the page address with ?as=clinician and the client the one with ?as=client: each voice is then labelled by who joined. Ask the clinician first whether the client has agreed to be recorded, and pass their answer; never assume it.',
-    inputSchema: { client_agreed_to_recording: z.boolean() },
-  }, async ({ client_agreed_to_recording: agreed }) => {
+    description: 'Open a session to be captured, and return a private link for the clinician and one for the client. Nothing is written down until the client agrees on their own page and the clinician presses start on theirs. Ask the clinician first whether the client has agreed to be recorded, and pass their answer; never assume it. With a capture code from the Clinician Workspace, the finished transcript goes to the Fidelity Engine and never to a file.',
+    inputSchema: { client_agreed_to_recording: z.boolean(), capture_code: z.string().optional() },
+  }, async ({ client_agreed_to_recording: agreed, capture_code: ticket }) => {
     if (!agreed) return text('not started: the client has not agreed to be recorded');
     if (!state.host) return text('voice host is not running; call voice_start');
-    if (state.session) return text('a session is already being captured; call voice_session_end first');
-    state.session = { startedAt: Date.now(), turns: [] };
-    log('session capture started');
-    return text(`capturing. Clinician: ${state.host.url}?as=clinician  Client: ${state.host.url}?as=client`);
+    try {
+      const links = await state.host.session('open', { ticket: ticket ?? null });
+      return text(`open. Clinician: ${links.clinician}  Client: ${links.client}`);
+    } catch (err) { return text(`not opened: ${err.message}`); }
   });
 
   server.registerTool('voice_session_end', {
-    description: 'Stop capturing and write the transcript (WebVTT, speakers labelled) to a new file. It holds the session in plain text: ingest it into the Fidelity Engine, then delete it. With discard, nothing is written.',
+    description: 'For a session opened without a capture code: stop capturing and write the transcript (WebVTT, speakers labelled) to a new file. It holds the session in plain text: ingest it into the Fidelity Engine, then delete it. With discard, nothing is written.',
     inputSchema: { file: z.string().min(1).optional().describe('path for the .vtt file; must not exist yet'), discard: z.boolean().optional() },
   }, async ({ file, discard }) => {
-    const s = state.session;
-    if (!s) return text('no session is being captured');
-    if (discard) { state.session = null; log('session discarded'); return text('discarded; nothing was written'); }
-    if (!file) return text('give a file path, or discard: true');
-    await state.host?.drain().catch(() => {}); // speech still being transcribed belongs to the session
+    if (!state.host) return text('no session is being captured');
     try {
-      writeFileSync(path.resolve(file), sessionVtt(s), { mode: 0o600, flag: 'wx' });
-    } catch (err) {
-      return text(`not written (${err.code}); the session is still held, so try another path`);
-    }
-    state.session = null;
-    log(`session written: ${s.turns.length} turns`);
-    return text(`${s.turns.length} turns written to ${path.resolve(file)}`);
+      if (discard) { await state.host.session('discard'); return text('discarded; nothing was written'); }
+      if (!file) return text('give a file path, or discard: true');
+      const turns = await state.host.session('save', { file: path.resolve(file) });
+      return text(`${turns} turns written to ${path.resolve(file)}`);
+    } catch (err) { return text(err.message); }
   });
 
   await server.connect(new StdioServerTransport());
